@@ -1,0 +1,130 @@
+name: Axiom CI
+
+on:
+  push:
+    branches: [ intelecs/main, intelecs/dev ]
+  pull_request:
+    branches: [ intelecs/main ]
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Target board"
+        default: "CubeOrange"
+        type: choice
+        options:
+          - SITL
+          - CubeOrange
+          - Pixhawk6X
+          - CubeBlack
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_DIR: /tmp/ccache
+
+jobs:
+  build-copter:
+    name: ArduCopter (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [ SITL, CubeOrange ]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup ArduPilot toolchain
+        run: |
+          Tools/environment_install/install-prereqs-ubuntu.sh -y
+          . ~/.profile
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-copter-${{ matrix.board }}-${{ github.sha }}
+          restore-keys: ccache-copter-${{ matrix.board }}-
+
+      - name: Configure
+        run: ./waf configure --board ${{ matrix.board }}
+
+      - name: Build ArduCopter
+        run: ./waf copter
+
+      - name: Upload firmware
+        if: matrix.board != 'SITL'
+        uses: actions/upload-artifact@v4
+        with:
+          name: arducopter-${{ matrix.board }}
+          path: build/${{ matrix.board }}/bin/arducopter*
+
+  build-tracker:
+    name: AntennaTracker (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [ SITL, CubeOrange ]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup ArduPilot toolchain
+        run: |
+          Tools/environment_install/install-prereqs-ubuntu.sh -y
+          . ~/.profile
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-tracker-${{ matrix.board }}-${{ github.sha }}
+          restore-keys: ccache-tracker-${{ matrix.board }}-
+
+      - name: Configure
+        run: ./waf configure --board ${{ matrix.board }}
+
+      - name: Build AntennaTracker
+        run: ./waf tracker
+
+      - name: Upload firmware
+        if: matrix.board != 'SITL'
+        uses: actions/upload-artifact@v4
+        with:
+          name: antennatracker-${{ matrix.board }}
+          path: build/${{ matrix.board }}/bin/antennatracker*
+
+  test-sitl-copter:
+    name: SITL Tests (Copter)
+    needs: build-copter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup ArduPilot toolchain
+        run: |
+          Tools/environment_install/install-prereqs-ubuntu.sh -y
+          . ~/.profile
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-sitl-test-${{ github.sha }}
+          restore-keys: ccache-sitl-test-
+
+      - name: Build SITL
+        run: |
+          ./waf configure --board SITL
+          ./waf copter
+
+      - name: Run basic SITL tests
+        run: |
+          Tools/autotest/autotest.py build.ArduCopter test.ArduCopter.ArmFeatures

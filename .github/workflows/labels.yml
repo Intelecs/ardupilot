@@ -1,0 +1,10 @@
+# Disabled upstream workflow — replaced by axiom-ci.yml
+# To re-enable, restore from upstream ArduPilot/ardupilot
+name: "(disabled)"
+on:
+  workflow_dispatch:
+jobs:
+  skip:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "This upstream workflow is disabled in the Intelecs fork."
