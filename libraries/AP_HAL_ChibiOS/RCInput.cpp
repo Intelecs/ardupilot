@@ -47,6 +47,10 @@ void RCInput::init()
     pulse_input_enabled = true;
 #endif
 
+#if HAL_PWM_INPUT_CHANNELS > 0
+    pwm_input.init();
+#endif
+
     _init = true;
 }
 
@@ -152,6 +156,9 @@ void RCInput::_timer_tick(void)
     }
 #endif
 
+#if HAL_PWM_INPUT_CHANNELS > 0
+    bool got_serial_input = false;
+#endif
     if (rcprot.new_input()) {
         WITH_SEMAPHORE(rcin_mutex);
         _rcin_timestamp_last_signal = AP_HAL::micros();
@@ -160,9 +167,31 @@ void RCInput::_timer_tick(void)
         rcprot.read(_rc_values, _num_channels);
         _rssi = rcprot.get_RSSI();
         _rx_link_quality = rcprot.get_rx_link_quality();
+#if HAL_PWM_INPUT_CHANNELS > 0
+        got_serial_input = true;
+#endif
     }
 
 #endif  // AP_RCPROTOCOL_ENABLED
+
+#if HAL_PWM_INPUT_CHANNELS > 0
+    // Parallel PWM RC input. A serial receiver, if present, wins for the
+    // tick in which it produced fresh input; otherwise we publish the
+    // per-channel pulse widths captured on the PWM_INPUT pins.
+#if AP_RCPROTOCOL_ENABLED
+    if (!got_serial_input)
+#endif
+    {
+        uint16_t widths[HAL_PWM_INPUT_CHANNELS];
+        if (pwm_input.read(widths)) {
+            WITH_SEMAPHORE(rcin_mutex);
+            _num_channels = MIN((uint8_t)HAL_PWM_INPUT_CHANNELS,
+                                (uint8_t)RC_INPUT_MAX_CHANNELS);
+            memcpy(_rc_values, widths, _num_channels * sizeof(_rc_values[0]));
+            _rcin_timestamp_last_signal = AP_HAL::micros();
+        }
+    }
+#endif
 
     // note, we rely on the vehicle code checking new_input()
     // and a timeout for the last valid input to handle failsafe

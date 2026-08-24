@@ -13,6 +13,7 @@ namespace ChibiOS {
     class I2CDevice;
     class I2CDeviceManager;
     class OpticalFlow;
+    class PWMInput;
     class RCInput;
     class RCOutput;
     class Scheduler;

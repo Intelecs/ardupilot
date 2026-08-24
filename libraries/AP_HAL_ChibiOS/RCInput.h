@@ -18,6 +18,7 @@
 
 #include "AP_HAL_ChibiOS.h"
 #include "Semaphores.h"
+#include "PWMInput.h"
 
 #include <AP_RCProtocol/AP_RCProtocol.h>
 
@@ -73,5 +74,9 @@ private:
 
 #if HAL_USE_EICU == TRUE
     ChibiOS::SoftSigReaderInt sig_reader;
+#endif
+
+#if HAL_PWM_INPUT_CHANNELS > 0
+    ChibiOS::PWMInput pwm_input;
 #endif
 };

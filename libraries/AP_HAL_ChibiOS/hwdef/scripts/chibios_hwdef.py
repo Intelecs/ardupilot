@@ -1934,6 +1934,53 @@ INCLUDE common.ld
 #endif
 ''')
 
+    def write_RCIN_PARALLEL_config(self, f):
+        '''write parallel PWM RC input config defines.
+
+        Collects any pin tagged with the RCIN_PARALLEL extra and emits an
+        ordered table of PAL lines to be captured by the AP_HAL_ChibiOS
+        PWMInput driver. Uses GPIO EXTI (both edges) under the hood, so no
+        timer alternate function is required -- any EXTI-capable GPIO works.
+
+        STM32 EXTI lines are shared by pin number across all ports (EXTI1
+        serves PA1/PB1/PC1/...), so two RCIN_PARALLEL pins with the same pin
+        number cannot coexist. This method errors out at hwdef generation
+        time in that case.
+
+        The tag deliberately does not start with "PWM" to avoid colliding
+        with extra_value('PWM', type=int)'s prefix scan.
+        '''
+        pins = []
+        seen_pin_numbers = {}
+        for label in self.bylabel.keys():
+            p = self.bylabel[label]
+            if not p.has_extra('RCIN_PARALLEL'):
+                continue
+            if p.pin in seen_pin_numbers:
+                self.error(
+                    "RCIN_PARALLEL EXTI line collision: %s and %s share pin number %u "
+                    "(STM32 EXTI lines are shared per pin number across ports)"
+                    % (seen_pin_numbers[p.pin], p.portpin, p.pin))
+            seen_pin_numbers[p.pin] = p.portpin
+            pins.append(p)
+
+        if not pins:
+            # nothing declared; RCInput compiles the feature out
+            return
+
+        HAL_PWM_INPUT_MAX = 10
+        if len(pins) > HAL_PWM_INPUT_MAX:
+            self.error(
+                "Too many RCIN_PARALLEL pins declared (%u); max is %u"
+                % (len(pins), HAL_PWM_INPUT_MAX))
+
+        f.write('\n// Parallel PWM RC input\n')
+        f.write('#define HAL_PWM_INPUT_CHANNELS %u\n' % len(pins))
+        for i, p in enumerate(pins):
+            f.write('#define HAL_PWM_INPUT_LINE_%u PAL_LINE(GPIO%s, %uU) // %s\n'
+                    % (i, p.port, p.pin, p.portpin))
+        f.write('\n')
+
     def write_I2C_config(self, f):
         '''write I2C config defines'''
         if not self.have_type_prefix('I2C'):
@@ -2552,6 +2599,7 @@ Please run: Tools/scripts/build_bootloaders.py %s
 
         if not self.is_bootloader_fw():
             self.write_PWM_config(f, ordered_timers)
+            self.write_RCIN_PARALLEL_config(f)
             self.write_I2C_config(f)
             self.write_UART_config(f)
         else:
