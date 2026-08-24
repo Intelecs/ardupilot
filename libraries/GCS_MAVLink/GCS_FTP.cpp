@@ -108,7 +108,11 @@ bool GCS_FTP::send_reply(const Transaction &reply)
     if (!HAVE_PAYLOAD_SPACE(reply.chan, FILE_TRANSFER_PROTOCOL)) {
         return false;
     }
-    uint8_t payload[251] = {};
+    mavlink_file_transfer_protocol_t pkt {};
+    pkt.target_network = 0;
+    pkt.target_system = reply.sysid;
+    pkt.target_component = reply.compid;
+    uint8_t *payload = pkt.payload;
     put_le16_ptr(payload, reply.seq_number);
     payload[2] = reply.session;
     payload[3] = static_cast<uint8_t>(reply.opcode);
@@ -116,11 +120,8 @@ bool GCS_FTP::send_reply(const Transaction &reply)
     payload[5] = static_cast<uint8_t>(reply.req_opcode);
     payload[6] = reply.burst_complete ? 1 : 0;
     put_le32_ptr(&payload[8], reply.offset);
-    memcpy(&payload[12], reply.data, sizeof(reply.data));
-    mavlink_msg_file_transfer_protocol_send(
-        reply.chan,
-        0, reply.sysid, reply.compid,
-        payload);
+    memcpy(&pkt.payload[12], reply.data, sizeof(reply.data));
+    mavlink_msg_file_transfer_protocol_send_struct(reply.chan, &pkt);
     return true;
 }
 
@@ -145,7 +146,7 @@ void GCS_FTP::Session::push_reply(Transaction &reply)
     last_send_ms = AP_HAL::millis(); // Used to detect active FTP session
 
     while (!send_reply(reply)) {
-        hal.scheduler->delay(2);
+        hal.scheduler->delay_microseconds(100);
     }
 
     if (reply.req_opcode == FTP_OP::TerminateSession) {
@@ -237,7 +238,11 @@ void GCS_FTP::Session::list_dir(Transaction &request, Transaction &response)
         // check how much space would be needed to emit the listing
         const int needed_space = gen_dir_entry((char *)response.data, sizeof(request.data), (char *)request.data, entry);
 
-        if (needed_space < 0 || needed_space > (int)sizeof(request.data)) {
+        // an entry needing the whole packet still does not fit, as the
+        // packing loop below only takes an entry which leaves the index
+        // inside the buffer. both loops must agree on which entries are
+        // skipped or the offsets they are counting drift apart
+        if (needed_space < 0 || needed_space >= (int)sizeof(request.data)) {
             continue;
         }
 
@@ -256,13 +261,24 @@ void GCS_FTP::Session::list_dir(Transaction &request, Transaction &response)
             continue;
         }
 
+        // this entry doesn't fit in a packet of its own, so no later list
+        // will be able to send it either. dropping it loses one file from
+        // the listing; breaking here would end the listing at an EndOfFile
+        // and lose every file after it as well
+        if (required_space >= (int)sizeof(response.data)) {
+            continue;
+        }
+
         // can't fit it in this one, leave it for the next list to send
         if ((required_space + index) >= (int)sizeof(request.data)) {
             break;
         }
 
-        // step the index forward and keep going
-        index += required_space + 1;
+        // step the index forward and keep going. required_space already
+        // includes the entry's null terminator (the trailing "%c" with a 0),
+        // so we must not add another - a stray second null would appear as an
+        // empty entry to clients, inflating their offset across paged listings.
+        index += required_space;
     }
 
     if (index == 0) {
@@ -284,14 +300,21 @@ void GCS_FTP::Session::list_dir(Transaction &request, Transaction &response)
 
 /*
   close a session
+
+  returns the error code friom the underlying close() call, or zero (no error) if the
+  file was closed already
  */
-void GCS_FTP::Session::close(void)
+int GCS_FTP::Session::close(void)
 {
+    int result = 0;
+
     if (fd != -1) {
-        AP::FS().close(fd);
+        result = AP::FS().close(fd);
         fd = -1;
     }
     last_send_ms = 0;
+
+    return result;
 }
 
 /*
@@ -317,8 +340,13 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
         reply.opcode = FTP_OP::Ack;
         break;
     case FTP_OP::TerminateSession:
-        close();
-        reply.opcode = FTP_OP::Ack;
+        if (close()) {
+            // close() operation indicated an error, errno
+            // was set by close() itself
+            GCS_FTP::error(reply, FTP_ERROR::FailErrno);
+        } else {
+            reply.opcode = FTP_OP::Ack;
+        }
         break;
     case FTP_OP::ListDirectory:
         list_dir(request, reply);
@@ -330,7 +358,7 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
             // no activity for 3s, assume client has
             // timed out receiving open reply, close
             // the file
-            close();
+            close();    // error code ignored
             fd = -1;
         }
         if (fd != -1) {
@@ -435,7 +463,7 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
 
         // actually open the file
         fd = AP::FS().open((char *)request.data,
-                           (request.opcode == FTP_OP::CreateFile) ? O_WRONLY|O_CREAT|O_TRUNC : O_WRONLY);
+                           (request.opcode == FTP_OP::CreateFile) ? O_WRONLY|O_CREAT|O_TRUNC : O_WRONLY|O_CREAT);
         if (fd == -1) {
             GCS_FTP::error(reply, FTP_ERROR::FailErrno);
             break;
@@ -578,11 +606,13 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
         }
 
         // this transfer size is enough for a full parameter file with max parameters
-        const uint32_t transfer_size = 500;
+        const uint32_t transfer_size = 2000;
+        reply.offset = request.offset;
         for (uint32_t i = 0; (i < transfer_size); i++) {
             // fill the buffer
             const ssize_t read_bytes = AP::FS().read(fd, reply.data, MIN(sizeof(reply.data), max_read));
             if (read_bytes == -1) {
+                reply.burst_complete = true;
                 GCS_FTP::error(reply, FTP_ERROR::FailErrno);
                 break;
             }
@@ -593,26 +623,27 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
             }
 
             if (read_bytes == 0) {
+                reply.burst_complete = true;
                 GCS_FTP::error(reply, FTP_ERROR::EndOfFile);
                 break;
             }
 
             reply.opcode = FTP_OP::Ack;
-            reply.offset = request.offset + i * max_read;
-            reply.burst_complete = ((read_bytes < max_read) || (i == (transfer_size - 1)));
+            // Signal to the client that they need to request another burst read to get more data
+            reply.burst_complete = (i == (transfer_size - 1));
             reply.size = (uint8_t)read_bytes;
 
             push_reply(reply);
 
-            if (read_bytes < max_read) {
-                // ensure the NACK which we send next is at the right offset
-                reply.offset += read_bytes;
-            }
+            // update the offset for the next read
+            reply.offset += read_bytes;
 
             // prep the reply to be used again
             reply.seq_number++;
 
-            hal.scheduler->delay(burst_delay_ms);
+            if (burst_delay_ms > 0) {
+                hal.scheduler->delay(burst_delay_ms);
+            }
         }
 
         if (reply.opcode != FTP_OP::Nack) {
@@ -647,9 +678,11 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
 
     case FTP_OP::TruncateFile:
     default:
-        // this was bad data, just nack it
+        // we don't implement this opcode. say so specifically, so a client
+        // preferring a newer opcode can tell "never heard of it" from "that
+        // command failed" and fall back to the older one
         GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "Unsupported FTP: %d", static_cast<int>(request.opcode));
-        GCS_FTP::error(reply, FTP_ERROR::Fail);
+        GCS_FTP::error(reply, FTP_ERROR::UnknownCommand);
         break;
     }
 
@@ -736,7 +769,7 @@ void GCS_FTP::worker(void)
             for (auto &s : sessions) {
                 if (s.last_send_ms != 0 &&
                     now - s.last_send_ms > FTP_SESSION_KILL_TIMEOUT) {
-                    s.close();
+                    s.close();   // error code ignored
                 }
             }
         }
@@ -750,7 +783,7 @@ void GCS_FTP::worker(void)
                     request.compid == s.compid &&
                     request.chan == s.chan) {
                     // close this session
-                    s.close();
+                    s.close();   // error code ignored
                 }
             }
             // always ACK, even if no sessions were closed
@@ -797,7 +830,7 @@ void GCS_FTP::worker(void)
                 continue;
             }
             // claim the session
-            s.close();
+            s.close();   // error code ignored
             s.session_id = request.session;
             s.sysid = request.sysid;
             s.compid = request.compid;

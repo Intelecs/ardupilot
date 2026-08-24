@@ -164,6 +164,19 @@ public:
      */
     virtual bool is_dma_enabled() const { return false; }
 
+    /*
+      return true if this port carries its data over a network
+      connection (e.g. a NET_Pn port) rather than over a physical
+      serial port.
+
+      If you are calling this you are probably doing something wrong;
+      users of a port should be agnostic as to how the bytes reach the
+      other end.  It exists only for the rare device whose protocol
+      itself cares - e.g. a gimbal which is told which of its own
+      interfaces to send its replies out of.
+     */
+    virtual bool is_network_port() const { return false; }
+
 #if HAL_UART_STATS_ENABLED
     // Helper to keep track of data usage since last call
     struct StatsTracker {
@@ -219,6 +232,9 @@ public:
     bool is_write_locked(void) const {
         return lock_write_key != 0;
     }
+
+    // check that the current thread owns the uart making certain operations possible
+    virtual bool is_owned_by_current_thread() const { return true; }
 
 protected:
     // key for a locked port

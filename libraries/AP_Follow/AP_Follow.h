@@ -77,7 +77,9 @@ public:
     // Target Estimation and Tracking Methods
     //==========================================================================
 
-    // Returns true if following is enabled and a recent target location update has been received.
+    // Returns true if a usable estimate of the configured target is available.  Every accessor
+    // below is gated on this, but a true return does not guarantee they will succeed, so callers
+    // must still check what each accessor returns.
     bool have_target() const;
 
     // Projects the target’s position, velocity, and heading forward using the latest updates, smoothing with input shaping if necessary 
@@ -99,7 +101,7 @@ public:
     // Retrieves the estimated global location and velocity of the target
     bool get_target_location_and_velocity(Location &loc, Vector3f &vel_ned);
 
-    // Retrieves the estimated global location and velocity of the target, including configured positional offsets (for LUA bindings).
+    // Retrieves the estimated global location including configured positional offsets and velocity of the target,  (for LUA bindings).
     bool get_target_location_and_velocity_ofs(Location &loc, Vector3f &vel_ned);
 
     // Retrieves the estimated target heading in degrees (0° = North, 90° = East) for LUA bindings.
@@ -115,8 +117,8 @@ public:
     // Accessor Methods
     //==========================================================================
 
-    // get target sysid
-    uint8_t get_target_sysid() const { return _sysid.get(); }
+    // get target sysid as a 32 bit number to allow for future expansion of MAV_SYSID
+    uint32_t get_target_sysid() const { return (uint32_t)_sysid.get(); }
 
     // get position controller.  this controller is not used within this library but it is convenient to hold it here
     const AC_P& get_pos_p() const { return _p_pos; }
@@ -169,6 +171,9 @@ private:
     // returns true if we should extract information from msg
     bool should_handle_message(const mavlink_message_t &msg) const;
 
+    // Returns true if the target data we hold is fresh and was supplied by the configured system.
+    bool have_target_data() const;
+
     // Checks whether the current estimate should be reset based on position and velocity errors.
     bool estimate_error_too_large() const;
     
@@ -194,14 +199,15 @@ private:
     //==========================================================================
 
     AP_Int8     _enabled;           // 1 = Follow mode is enabled; 0 = disabled
-    AP_Int16    _sysid;             // MAVLink system ID of the target (0 = auto-select first sender)
+    AP_Int16    _sysid;             // MAVLink system ID of the target (0 = no target selected)
     AP_Float    _dist_max_m;        // Maximum allowed distance to target in meters; if exceeded, estimation is rejected
     AP_Int8     _offset_type;       // Offset frame type: 0 = NED, 1 = relative to lead vehicle heading
     AP_Vector3f _offset_m;          // Offset from lead vehicle (meters), in NED or FRD frame depending on _offset_type
     AP_Int8     _yaw_behave;        // Yaw behavior mode (see YawBehave enum)
-    AP_Int8     _alt_type;          // Altitude reference: 0 = absolute, 1 = relative to home
+    AP_Enum<Location::AltFrame>    _alt_type;          // altitude source for follow mode
     AC_P        _p_pos;             // Position error P-controller for optional altitude following
     AP_Int16    _options;           // Bitmask of follow behavior options (e.g., mount follow, etc.)
+    AP_Float    _timeout;           // position estimate timeout after x milliseconds
 
     AP_Float    _accel_max_ne_mss;  // Max horizontal acceleration for kinematic shaping (m/s²)
     AP_Float    _jerk_max_ne_msss;  // Max horizontal jerk for kinematic shaping (m/s³)
@@ -235,8 +241,7 @@ private:
     Vector3f    _ofs_estimate_vel_ned_ms;       // Estimated velocity with offsets applied (NED frame)
     Vector3f    _ofs_estimate_accel_ned_mss;    // Estimated acceleration with offsets applied (NED frame)
 
-    bool        _automatic_sysid;               // True if target sysid was automatically selected
-    int16_t     _sysid_used;                    // Currently active sysid used for updates
+    int16_t     _sysid_of_data;                    // sysid that supplied the target data we currently hold
     float       _dist_to_target_m;              // Horizontal distance to target, for reporting (meters)
     float       _bearing_to_target_deg;         // Bearing to target from vehicle (degrees, 0 = North)
     bool        _offsets_were_zero;             // True if initial offset was zero before being initialized
